@@ -1,0 +1,124 @@
+pragma solidity ^0.8.0;
+
+import "@openzeppelin/contracts/token/ERC721/extensions/ERC721URIStorage.sol";
+import "@openzeppelin/contracts/utils/Counters.sol";
+
+interface IProjectRegistry {
+    function projectExists(string memory _name) external view returns (bool);
+    function isProjOwner(string memory _name, address _address) external view returns (bool);
+    function setAllTokensSold(string memory _name) external;
+    function setProjectDetails(string memory _name, uint256 _tokenPrice, uint256 _totalTokens, uint256 _totalFunding) external;
+    function addFunder(string memory _name, address _funder, uint256 _contribution) external;
+}
+
+contract OpenFilmsMainNFTContract is ERC721URIStorage {
+    using Counters for Counters.Counter;
+    Counters.Counter private _tokenIds;
+
+    IProjectRegistry public projectRegistry;
+    address public owner;
+    address public pendingOwner;
+    address public claimAddress;
+    bool public registryHasBeenSet = false;
+
+    mapping(string => uint256) public nextTokenId;
+    mapping(string => uint256) public availableTokens;
+    mapping(string => uint256) public tokensSold;
+    mapping(string => uint256) public nftPrice; // In wei
+    mapping(string => uint256) public collectedFunding;
+    mapping(uint256 => string) public tokenIdToProjectName;
+    mapping(string => bool) public mintedProjects;
+    mapping(string => uint256) public projectTotalFundingRequirement;
+    mapping(string => string) public projectTokenURIs;
+
+    event Minted(address indexed projectOwner, string indexed projectName, uint256 numberOfTokens, string tokenURI);
+    event Purchased(address indexed buyer, string indexed projectName, uint256 tokenQuantity, uint256 totalCost);
+    event RegistryAddressSet(address indexed setter, address indexed registryAddress);
+    event ClaimAddressSet(address indexed setter, address indexed newClaimAddress);
+    event OwnershipTransferInitiated(address indexed initialOwner, address indexed pendingOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+
+    constructor() ERC721("OpenFilms", "OFM") {
+        owner = msg.sender;
+    }
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Not the owner");
+        _;
+    }
+
+    function setRegistryAddress(address _projectRegistryAddress) external onlyOwner {
+        projectRegistry = IProjectRegistry(_projectRegistryAddress);
+        emit RegistryAddressSet(msg.sender, _projectRegistryAddress);
+    }
+
+    function setClaimAddress(address _claimAddress) external onlyOwner {
+        claimAddress = _claimAddress;
+        emit ClaimAddressSet(msg.sender, _claimAddress);
+    }
+
+    function mintNFT(
+        string memory projectName,
+        uint256 totalFundingRequirement,
+        string memory tokenURI
+    ) public {
+        require(projectRegistry.projectExists(projectName), "Project does not exist");
+        require(projectRegistry.isProjOwner(projectName, msg.sender), "Only the project owner can mint");
+        require(!mintedProjects[projectName], "Tokens for this project have already been minted.");
+        require(nftPrice[projectName] >= 25 * 10**18 && nftPrice[projectName] % (25 * 10**18) == 0, "NFT price must be at least 25 MATIC and multiples of 25 MATIC");
+        require(totalFundingRequirement >= 500 * 10**18 && totalFundingRequirement % (500 * 10**18) == 0, "Total funding must be at least 500 MATIC and multiples of 500 MATIC");
+
+        projectTotalFundingRequirement[projectName] = totalFundingRequirement;
+
+        projectRegistry.setProjectDetails(projectName, nftPrice[projectName], 1, totalFundingRequirement);
+        mintedProjects[projectName] = true;
+
+        // Store the token URI in a mapping
+        projectTokenURIs[projectName] = tokenURI;
+    }
+
+    function buyNFT(string memory projectName) public payable {
+        require(msg.value > 0, "Must send some Ether");
+        require(nftPrice[projectName] > 0, "NFT price not set for this project");
+        
+        uint256 totalFundingRequirement = projectTotalFundingRequirement[projectName];
+        require(msg.value == nftPrice[projectName], "Incorrect amount sent for NFT purchase");
+        
+        uint256 combinedFunding = collectedFunding[projectName] + msg.value;
+        require(combinedFunding <= totalFundingRequirement, "Project has reached its funding requirement");
+
+        // Retrieve token URI set by the minter
+        string memory tokenURI = projectTokenURIs[projectName];
+
+        _tokenIds.increment();
+        uint256 newTokenId = _tokenIds.current();
+        _mint(msg.sender, newTokenId);
+        _setTokenURI(newTokenId, tokenURI);
+        tokenIdToProjectName[newTokenId] = projectName;
+
+        collectedFunding[projectName] += msg.value;
+        address payable destination = payable(claimAddress);
+        require(destination != address(0), "Claim address not set");
+        destination.transfer(msg.value);
+
+        if (collectedFunding[projectName] >= totalFundingRequirement) {
+            projectRegistry.setAllTokensSold(projectName);
+        }
+
+        projectRegistry.addFunder(projectName, msg.sender, msg.value);
+        emit Purchased(msg.sender, projectName, 1, msg.value);
+    }
+
+    function transferOwnership(address newOwner) public onlyOwner {
+        require(newOwner != address(0) && newOwner != owner, "Invalid new owner address");
+        pendingOwner = newOwner;
+        emit OwnershipTransferInitiated(owner, pendingOwner);
+    }
+
+    function claimOwnership() public {
+        require(msg.sender == pendingOwner, "Not the pending owner");
+        emit OwnershipTransferred(owner, pendingOwner);
+        owner = pendingOwner;
+        pendingOwner = address(0);
+    }
+}
